@@ -1,2 +1,42 @@
+# ビルド対象のターゲット
+# 指定しておくと`--target`なしでcargoコマンドを実行できる。
+# rust-analyzerもこの設定を読むので、ホスト(aarch64-apple-darwin)向けに解析されて
+# `"efiapi" is not a supported ABI`のような誤検知が出るのを防げる
 [build]
 target = "x86_64-unknown-uefi"
+
+# -Cforce-unwind-tables:  スタック巻き戻し情報(PE/COFFなら`.pdata`/`.xdata`)を必ず埋め込む。
+#                         各関数のフレームサイズや戻りアドレスの位置を記録した表で、
+#                         panic=abortのターゲットでは省略されがちだが、
+#                         panic時に自前でバックトレースを出すために必要
+# -Cforce-frame-pointers: フレームポインタ(RBP)を常に維持する。
+#                         最適化が効くとRBPは作業用レジスタとして使い回され、フレームの連鎖が切れる。
+#                         維持しておけばRBPを辿るだけでコールスタックを復元できるので、
+#                         バックトレースの実装が簡単になる
+# -Cno-redzone:           red zoneを無効化する。red zoneとは「RSPより下の128byteは、
+#                         他を呼ばない関数がRSPを動かさずに勝手に使ってよい」というABI上の規約。
+#                         割り込みが入るとCPUは現在のRSPの直下にレジスタを積むため、
+#                         red zone使用中に割り込まれると中身が壊れる。
+#                         ユーザ空間と違い、ベアメタルでは誰もそれを避けてくれない。
+#                         なおx86_64-unknown-uefiは既定で`disable-redzone: true`なので現状は冗長。
+#                         独自ターゲットを定義したときに効いてくる
+# NOTE: 環境変数`RUSTFLAGS`が設定されているとそちらが優先され、ここの指定は無視される
+rustflags = ["-Cforce-unwind-tables", "-Cforce-frame-pointers", "-Cno-redzone"]
+
+# NOTE: このセクションはnightlyでのみ有効。stableではエラーも警告も出さず黙って無視されるので、
+#       「書いたのに効いていない」ことに気づきにくい。
+#       有効にするにはrust-toolchain.tomlでnightlyを指定し、`rustup component add rust-src`が必要
+[unstable]
+# rustupが配布するビルド済みのcore/allocをリンクする代わりに、ソースからビルドし直す。
+# 上のrustflags(特に-Cno-redzone)をcore自身にも適用するため、
+# またビルド済みバイナリが配布されない独自ターゲットに対応するために使う。
+#   core:              no_stdの土台
+#   compiler_builtins: コンパイラが暗黙に呼ぶ低レベルルーチン(128bit除算など)
+#   alloc:             Vec/Box/String。`#[global_allocator]`に自前アロケータを登録すれば使える
+#   panic_abort:       panic時にabortするランタイム
+build-std = ["core", "compiler_builtins", "alloc", "panic_abort"]
+# compiler_builtinsの`mem`フィーチャを有効にし、memcpy/memset/memcmp/memmoveを提供させる。
+# LLVMは構造体のコピーやスライス操作をこれらの呼び出しにコンパイルするが、
+# OSの無い環境にlibcはいないので、指定しないと`undefined symbol: memcpy`でリンクエラーになる。
+# (ビルド済みのrust-stdには最初から入っているが、build-stdを始めると自分で面倒を見る必要がある)
+build-std-features = ["compiler-builtins-mem"]
