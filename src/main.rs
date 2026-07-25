@@ -1,16 +1,25 @@
 #![no_std]
 #![no_main]
 
+use core::arch::asm;
 use core::mem::offset_of;
 use core::mem::size_of;
 use core::panic::PanicInfo;
 use core::ptr::null_mut;
 use core::slice;
 
+/// UEFI仕様のvoid*
+/// C のvoid *は、「型は不明だがとりあえずメモリ上のどこかを指すアドレス」を表すポインタ
+/// どのプロトコルが返るかはGUID次第なので、型を固定して書けない
 type EfiVoid = u8;
-type EfiHandle = u64;
+/// typedef VOID *EFI_HANDLE;
+/// claude: ファームウェアが内部で管理しているオブジェクト(ロード済みイメージ、デバイス、プロトコルの実体など)を表す不透明な識別子
+/// claude: 中身を見ることは想定されてない
+type EfiHandle = usize;
+/// claude: no_stdでallocatorがないため、ヒープを使用するstringは使えない。ので、'staticとしてライフタイムをプログラム終了時までとしてヒープなしで文字列を使用している
 type Result<T> = core::result::Result<T, &'static str>;
 
+/// 結果を変数に束縛しなかった場合、警告が出るようにmust_useをつけている
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 #[must_use]
 #[repr(u64)]
@@ -39,7 +48,7 @@ fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
     }
     loop {
         // 割り込みがあるまで停止
-        unsafe { core::arch::asm!("hlt") }
+        unsafe { asm!("hlt") }
     }
 }
 
@@ -55,7 +64,7 @@ struct EfiBootServicesTable {
     /// 今使いたいのは`locate_protocol`だけなのでskip
     _skip: [u8; 320],
     /// GUIDを指定してプロトコルを検索し、ポインタを受け取る
-    locate_protocol: extern "win64" fn(
+    locate_protocol: extern "efiapi" fn(
         protocol: *const EfiGuid,
         registration: *const EfiVoid,
         interface: *mut *mut EfiVoid,
@@ -174,7 +183,7 @@ fn locate_graphic_protocol<'a>(
     Ok(unsafe { &*graphic_output_protocol })
 }
 
-/// パニック時の停止処理。
+/// パニック時の停止処理
 ///
 /// `no_std` ではパニック時の挙動を自前で定義する必要がある。testビルドでは
 /// std側の実装と衝突するため `cfg(not(test))` で除外している。
@@ -183,6 +192,6 @@ fn locate_graphic_protocol<'a>(
 fn panic(_info: &PanicInfo) -> ! {
     loop {
         // 割り込みがあるまで停止
-        unsafe { core::arch::asm!("hlt") }
+        unsafe { asm!("hlt") }
     }
 }
