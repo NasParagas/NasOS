@@ -30,18 +30,31 @@ enum EfiStatus {
 /// UEFIアプリケーションのentry point
 ///
 /// GOPからフレームバッファの情報を取得し、画面全体を指定した色で塗りつぶす
-/// `x86_64-unknown-uefi`のリンカが`/entry:efi_main`でこのシンボルを解決するため、`no_mangle`で関数名が修飾されないように
+/// `x86_64-unknown-uefi`をtargetとすると、rustcがリンカに対して(デフォルトでは)`/entry:efi_main`を渡すため、この名前のシンボルがPE headerのエントリポイントとして書き込まれる
+/// symbol maglingによって関数名が修飾されるとシンボル名が修飾されてエントリポイントとしての判定に影響が出るため、`no_mangle`として修飾されないようにしている
+/// 参考:
+/// https://doc.rust-lang.org/rustc/platform-support/unknown-uefi.html#:~:text=Similarly%2C%20the%20entry,set%20to%20abort%2C
+/// https://doc.rust-lang.org/stable/rustc/symbol-mangling/index.html
 #[unsafe(no_mangle)]
-fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
-    let mut vram = init_vram(efi_system_table).expect("Failed to initialize vram");
-    for y in 0..vram.height {
-        for x in 0..vram.width {
-            if let Some(pixel) = vram.pixel_at_mut(x, y) {
-                *pixel = 0x8c7db3;
+extern "efiapi" fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
+    const BACKGROUND_COLOR: u32 = 0x8c7db3;
+    const FOREGROUND_COLOR: u32 = 0x000000;
+    // frame buffer を初期化
+    let mut display = init_display(efi_system_table).expect("Failed to initialize vram");
+    for y in 0..display.height {
+        for x in 0..display.width {
+            if let Some(pixel) = display.pixel_at_mut(x, y) {
+                *pixel = BACKGROUND_COLOR;
             }
         }
     }
-    draw_str(&mut vram, 32, 32, 0x000000, "Hello, world!\nnas booted.");
+    draw_str(
+        &mut display,
+        32,
+        32,
+        FOREGROUND_COLOR,
+        "Hello, world!\nnas booted.",
+    );
     loop {
         // 割り込みがあるまで停止
         unsafe { asm!("hlt") }
@@ -118,7 +131,7 @@ struct VramBufferInfo {
     pixels_per_line: i64,
 }
 
-fn init_vram(efi_system_table: &EfiSystemTable) -> Result<VramBufferInfo> {
+fn init_display(efi_system_table: &EfiSystemTable) -> Result<VramBufferInfo> {
     let graphic_protocol = locate_graphic_protocol(efi_system_table)?;
     Ok(VramBufferInfo {
         buf: graphic_protocol.mode.frame_buffer_base as *mut u8,
@@ -251,6 +264,8 @@ fn draw_str<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, s: &str) {
 /// UEFIの仕様で固定されているべきの並び順が変わってしまう可能性がある。
 /// そのため`#[repr(C)]`が必要
 /// 参考: https://uefi.org/specs/UEFI/2.10/04_EFI_System_Table.html#efi-boot-services-table
+/// extern "efiapi"については⇩を参考
+/// https://doc.rust-lang.org/rustc/platform-support/unknown-uefi.html#:~:text=The%20special%20efiapi,targets%20at%20least).
 #[repr(C)]
 struct EfiBootServicesTable {
     /// `EFI_TABLE_HEADER`(24byte) + いろいろな関数ポインタ(4 x 8byte)
