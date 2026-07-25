@@ -250,11 +250,34 @@ fn draw_str<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, s: &str) {
 /// rustではコンパイラがメモリ上でのフィールドの並び順を自由に変えてしまうので、
 /// UEFIの仕様で固定されているべきの並び順が変わってしまう可能性がある。
 /// そのため`#[repr(C)]`が必要
+/// 参考: https://uefi.org/specs/UEFI/2.10/04_EFI_System_Table.html#efi-boot-services-table
 #[repr(C)]
 struct EfiBootServicesTable {
-    /// `EFI_TABLE_HEADER`(24byte) + いろいろな関数ポインタ(37 x 8byte)
+    /// `EFI_TABLE_HEADER`(24byte) + いろいろな関数ポインタ(4 x 8byte)
     /// 今使いたいのは`locate_protocol`だけなのでskip
-    _skip: [u8; 320],
+    _skip0: [u8; 56],
+    /// 参考: https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-getmemorymap
+    /// memory map は 以下の構造体の配列として返却される
+    /// typedef struct {
+    ///     UINT32                     Type;
+    ///     EFI_PHYSICAL_ADDRESS       PhysicalStart;
+    ///     EFI_VIRTUAL_ADDRESS        VirtualStart;
+    ///     UINT64                     NumberOfPages;
+    ///     UINT64                     Attribute;
+    /// } EFI_MEMORY_DESCRIPTOR;
+    /// その memory region がどのような用途なのか、が Type に格納されている
+    /// memory map =
+    /// このマシンの物理/仮想メモリのどこが何に使われていて、どこを使って良いのか
+    /// の一覧表
+    get_memory_map: extern "efiapi" fn(
+        memory_map_size: *mut usize,
+        // ファームウェアが現在の memory map を配置するbufferへのpointer
+        memory_map: *mut u8,
+        map_key: *mut usize,
+        descriptor_size: *mut usize,
+        descriptor_version: *mut u32,
+    ) -> EfiStatus,
+    _skip1: [u8; 256],
     /// GUIDを指定してプロトコルを検索し、ポインタを受け取る
     locate_protocol: extern "efiapi" fn(
         protocol: *const EfiGuid,
@@ -262,18 +285,16 @@ struct EfiBootServicesTable {
         interface: *mut *mut EfiVoid,
     ) -> EfiStatus,
 }
-
-/// `locate_protocol`が仕様通り320 byte目に来ていることの検証
-/// ズレると別の関数が呼ばれて不定な動作となる
+const _: () = assert!(offset_of!(EfiBootServicesTable, get_memory_map) == 56);
 const _: () = assert!(offset_of!(EfiBootServicesTable, locate_protocol) == 320);
 
 /// UEFIのSystem Table。ファームウェアが`efi_main`の引数として渡してくれる
 ///
 /// ここからBoot Services Tableを受け取り、各種protocolへ到達する
+/// 参考: https://uefi.org/specs/UEFI/2.10/04_EFI_System_Table.html#efi-system-table-1
 #[repr(C)]
 struct EfiSystemTable {
     /// `EFI_TABLE_HEADER`(24byte) + いろいろ(9 x 8byte)読み飛ばす
-    /// FirmwareVender,FirmwareRevision,Console関連のhandle/Protocol Pointer,RuntimeServices(計72byte)
     _skip: [u8; 96],
     /// EFI Boot Services Tableへの参照
     pub boot_services: &'static EfiBootServicesTable,
