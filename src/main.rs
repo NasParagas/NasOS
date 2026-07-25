@@ -41,6 +41,7 @@ fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
             }
         }
     }
+    draw_str(&mut vram, 32, 32, 0x000000, "Hello, world!\nnas booted.");
     loop {
         // 割り込みがあるまで停止
         unsafe { asm!("hlt") }
@@ -126,6 +127,123 @@ fn init_vram(efi_system_table: &EfiSystemTable) -> Result<VramBufferInfo> {
         pixels_per_line: graphic_protocol.mode.info.pixels_per_scan_line as i64,
     })
 }
+
+/// フォント1文字ぶんのセルの大きさ(px)
+const FONT_WIDTH: i64 = 8;
+const FONT_HEIGHT: i64 = 16;
+
+/// `font.txt`をコンパイル時に解釈したビットマップフォント
+///
+/// `FONT[文字コード][行]`が、その行8ドットぶんのビットマスク。最上位bitが左端のドットに対応する。
+/// 256文字 x 16byte = 4KBがそのままバイナリのread only領域に載る
+static FONT: [[u8; FONT_HEIGHT as usize]; 256] = parse_font(include_str!("../font.txt"));
+
+/// `font.txt`を解釈して、1行=1byteのビットマスクに変換する
+///
+/// 想定する形式:
+///   `0xNN`       これ以降が文字コードNNのグリフであることを示す
+///   `.`と`*`の行  グリフの1行。`*`が点灯するドット
+///   空行          読み飛ばす(グリフ間の区切りに使われているが、行数は揃っていない)
+///
+/// `const fn`なのでコンパイル時に評価され、実行時のパースコストはゼロ。
+/// データが壊れていればコンパイルエラーになる。
+/// なお`font.txt`には9文字ある行が存在する可能性があるため、9文字目以降は読み捨てている
+const fn parse_font(src: &str) -> [[u8; FONT_HEIGHT as usize]; 256] {
+    let src = src.as_bytes();
+    let mut font = [[0u8; FONT_HEIGHT as usize]; 256];
+    // 今読んでいるグリフの文字コードと、その何行目か
+    let mut code = 0;
+    let mut row = 0;
+    let mut i = 0;
+    while i < src.len() {
+        // 改行までを1行として切り出す
+        let mut end = i;
+        while end < src.len() && src[end] != b'\n' {
+            end += 1;
+        }
+        let len = end - i;
+        if len == 0 {
+            // 空行なので何もしない
+        } else if src[i] == b'0' && len >= 4 && src[i + 1] == b'x' {
+            code = hex_digit(src[i + 2]) * 16 + hex_digit(src[i + 3]);
+            row = 0;
+        } else {
+            assert!(len >= FONT_WIDTH as usize, "グリフの行が8文字に満たない");
+            assert!(row < FONT_HEIGHT as usize, "1つのグリフが16行を超えている");
+            let mut bits = 0u8;
+            let mut dx = 0;
+            while dx < FONT_WIDTH as usize {
+                if src[i + dx] == b'*' {
+                    // 左端のドットを最上位bitに置く
+                    bits |= 1 << (FONT_WIDTH as usize - 1 - dx);
+                }
+                dx += 1;
+            }
+            font[code][row] = bits;
+            row += 1;
+        }
+        i = end + 1;
+    }
+    font
+}
+
+/// 16進数1桁を数値に変換する
+const fn hex_digit(c: u8) -> usize {
+    match c {
+        b'0'..=b'9' => (c - b'0') as usize,
+        b'a'..=b'f' => (c - b'a' + 10) as usize,
+        b'A'..=b'F' => (c - b'A' + 10) as usize,
+        _ => panic!("フォント定義に16進数でない文字がある"),
+    }
+}
+
+/// 文字コードを指定してグリフを1つ描画する
+///
+/// `(x, y)`は8*16の文字セルの左上のpixel座標。
+/// 画面外へはみ出したドットは`pixel_at_mut`が`None`を返すので黙って捨てられる
+fn draw_font_glyph<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, code: u8) {
+    let glyph = &FONT[code as usize];
+    for dy in 0..FONT_HEIGHT {
+        let bits = glyph[dy as usize];
+        for dx in 0..FONT_WIDTH {
+            // 最上位bitが左端なので、左から順に見るには上位bitから取り出す
+            if (bits >> (FONT_WIDTH - 1 - dx)) & 1 == 0 {
+                continue;
+            }
+            if let Some(pixel) = buf.pixel_at_mut(x + dx, y + dy) {
+                *pixel = color;
+            }
+        }
+    }
+}
+
+/// 1文字を描画する
+///
+/// `font.txt`の0x80以降はCP437と半角カナが混在した並びでUnicodeと対応しないため、
+/// ASCII以外は`?`で代替する
+fn draw_char<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, c: char) {
+    let code = if c.is_ascii() { c as u8 } else { b'?' };
+    draw_font_glyph(buf, x, y, color, code);
+}
+
+/// 文字列を描画する
+///
+/// `(x, y)`は1文字目の文字セルの左上のpixel座標。
+/// `\n`があれば、最初に指定したxまで戻って1行ぶん下に下がる
+fn draw_str<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, s: &str) {
+    let mut cx = x;
+    let mut cy = y;
+    for c in s.chars() {
+        if c == '\n' {
+            cx = x;
+            cy += FONT_HEIGHT;
+            continue;
+        }
+        draw_char(buf, cx, cy, color, c);
+        cx += FONT_WIDTH;
+    }
+}
+
 /// UEFIのBoot Service Table
 ///
 /// ファームウェアが提供する関数ポインタ群。
