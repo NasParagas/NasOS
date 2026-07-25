@@ -21,7 +21,7 @@ enum EfiStatus {
 /// UEFIアプリケーションのentry point
 ///
 /// GOPからフレームバッファの情報を取得し、画面全体を指定した色で塗りつぶす
-/// UEFI側は`efi_main`という名前を期待するので、no_mangleで名前修飾を抑止
+/// `x86_64-unknown-uefi`のリンカが`/entry:efi_main`でこのシンボルを解決するため、`no_mangle`で関数名が修飾されないように
 #[unsafe(no_mangle)]
 fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
     let efi_graphics_output_protocol = locate_graphic_protocol(efi_system_table).unwrap();
@@ -33,7 +33,7 @@ fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
     let vram = unsafe {
         slice::from_raw_parts_mut(vram_addr as *mut u32, vram_byte_size / size_of::<u32>())
     };
-    // NOTE: RGBの順を想定。mode.info.pixel_formatで確認可能
+    // NOTE: u32を0x00RRGGBBとして書き込む(リトルエンディアンなのでメモリ上はB,G,R,予約の順)。(今は_skipとしているが)mode.info.pixel_formatで確認可能
     for e in vram {
         *e = 0x00ffffff;
     }
@@ -46,7 +46,7 @@ fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
 /// UEFIのBoot Service Table
 ///
 /// ファームウェアが提供する関数ポインタ群。
-/// rustではコンパイラがメモリ上でのフィールドの並び順を自由に変えてよい(らしい)ので、
+/// rustではコンパイラがメモリ上でのフィールドの並び順を自由に変えてしまうので、
 /// UEFIの仕様で固定されているべきの並び順が変わってしまう可能性がある。
 /// そのため`#[repr(C)]`が必要
 #[repr(C)]
@@ -71,14 +71,15 @@ const _: () = assert!(offset_of!(EfiBootServicesTable, locate_protocol) == 320);
 /// ここからBoot Services Tableを受け取り、各種protocolへ到達する
 #[repr(C)]
 struct EfiSystemTable {
-    /// `EFI_TABLE_HEADER`(24byte) + いろいろな関数ポインタ(9 x 8byte)を読み飛ばす
+    /// `EFI_TABLE_HEADER`(24byte) + いろいろ(9 x 8byte)読み飛ばす
+    /// FirmwareVender,FirmwareRevision,Console関連のhandle/Protocol Pointer,RuntimeServices(計72byte)
     _skip: [u8; 96],
     /// EFI Boot Services Tableへの参照
     pub boot_services: &'static EfiBootServicesTable,
 }
 
-/// `locate_protocol`が仕様通り320 byte目に来ていることの検証
-/// ズレると別の関数が呼ばれて不定な動作となる
+/// `boot_services`が仕様通り320 byte目に来ていることの検証
+/// ズレると別のポインタをBoot Services Tableとして参照してしまう
 const _: () = assert!(offset_of!(EfiSystemTable, boot_services) == 96);
 
 /// Graphics Output Protocol のGUID。
@@ -119,7 +120,7 @@ struct EfiGraphicsOutputProtocol<'a> {
 const _: () = assert!(offset_of!(EfiGraphicsOutputProtocol, mode) == 24);
 const _: () = assert!(size_of::<EfiGraphicsOutputProtocol>() == 32);
 
-/// EFI Graphic Protocol
+/// GOPの現在のMode情報
 ///
 /// メモリ上のfieldの場所が変わらないように#[repr(C)]とする
 /// EFI_PHYSICAL_ADDRESS は u64 らしい
@@ -153,7 +154,6 @@ struct EfiGraphicsOutputModeInformation {
     /// 水平方向のデータに含まれる画素数
     /// (例)64byte分を一回で転送するCPUだと、1366x768のディスプレイでは1366ではなく1376転送したい
     /// そういう場合に、h_resは1366だがこっちは1376となったりする。pixel座標の計算はこちらを使用する
-    /// (この場所にお絵描きできそう)
     pub pixels_per_scan_line: u32,
 }
 const _: () = assert!(size_of::<EfiGraphicsOutputModeInformation>() == 36);
