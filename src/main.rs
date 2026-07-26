@@ -3,6 +3,7 @@
 
 use core::arch::asm;
 use core::cmp::min;
+use core::fmt::Write;
 use core::mem::offset_of;
 use core::mem::size_of;
 use core::panic::PanicInfo;
@@ -48,13 +49,49 @@ extern "efiapi" fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSyst
             }
         }
     }
-    draw_str(
-        &mut display,
-        32,
-        32,
-        FOREGROUND_COLOR,
-        "Hello, world!\nnas booted.",
-    );
+    let mut writer = DisplayWriter::new(&mut display, 32, 32, FOREGROUND_COLOR);
+    let _ = writeln!(writer, "Hello!");
+    let _ = writeln!(writer, "Nas booted.");
+
+    // UEFI から取得した memory map を保持する予定の変数
+    let mut memory_map = MemoryMapHolder::new();
+    let status = efi_system_table
+        .boot_services
+        .get_memory_map(&mut memory_map);
+    if status == EfiStatus::Success {
+        let _ = writeln!(writer, "Get memory map.");
+        // writerがカーソルを保持しているので、writeln!のたびに次の行へ進む
+        for e in memory_map.iter() {
+            // CONVENTIONAL_MEMORY が通常の DRAM として使える領域なので、これのみ表示
+            if e.memory_type != EfiMemoryType::EfiConventionalMemory {
+                continue;
+            }
+            // UEFIのpage sizeは常に4KiB。壊れたdescriptorが来てもpanicしないよう
+            // saturating演算にしておく(この時点ではpanicしても何も表示できない)
+            let bytes = e.number_of_pages.saturating_mul(4096);
+            let end = e.physical_start.saturating_add(bytes);
+            // 画面外へはみ出した行はpixel_at_mutが捨てるので、何も起きない
+            let _ = writeln!(
+                writer,
+                "{:#018x}-{:#018x} {:?}",
+                e.physical_start, end, e.memory_type
+            );
+            let total_pages: u64 = memory_map
+                .iter()
+                .filter(|e| e.memory_type == EfiMemoryType::EfiConventionalMemory)
+                .map(|e| e.number_of_pages)
+                .sum();
+            let _ = writeln!(
+                writer,
+                "Available memory: {} MiB ({} pages)",
+                total_pages * 4096 / 1024 / 1024,
+                total_pages
+            );
+        }
+    } else {
+        let _ = writeln!(writer, "Failed to get memory map.");
+    }
+
     loop {
         // 割り込みがあるまで停止
         unsafe { asm!("hlt") }
@@ -244,16 +281,52 @@ fn draw_char<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, c: char) {
 /// `(x, y)`は1文字目の文字セルの左上のpixel座標。
 /// `\n`があれば、最初に指定したxまで戻って1行ぶん下に下がる
 fn draw_str<T: Bitmap>(buf: &mut T, x: i64, y: i64, color: u32, s: &str) {
-    let mut cx = x;
-    let mut cy = y;
-    for c in s.chars() {
-        if c == '\n' {
-            cx = x;
-            cy += FONT_HEIGHT;
-            continue;
+    // 書き込み位置を進める処理はDisplayWriterと同じなので、そちらに任せる
+    let _ = DisplayWriter::new(buf, x, y, color).write_str(s);
+}
+
+/// カーソルを保持して、続きから文字を書いていくためのwriter
+///
+/// `core::fmt::Write`を実装しているので`write!`/`writeln!`マクロが使える。
+/// `no_std`にはヒープが無く`format!`(結果を`String`で返す)が使えないため、
+/// 「フォーマット結果を1文字ずつ受け取って、その場で描画する」この形を取る。
+/// バッファもアロケータも要らない
+struct DisplayWriter<'a, T: Bitmap> {
+    buf: &'a mut T,
+    color: u32,
+    /// 改行したときに戻るx座標
+    left: i64,
+    /// 次の1文字を書くセルの左上のpixel座標
+    x: i64,
+    y: i64,
+}
+
+impl<'a, T: Bitmap> DisplayWriter<'a, T> {
+    /// `(x, y)`は1文字目の文字セルの左上のpixel座標
+    fn new(buf: &'a mut T, x: i64, y: i64, color: u32) -> Self {
+        Self {
+            buf,
+            color,
+            left: x,
+            x,
+            y,
         }
-        draw_char(buf, cx, cy, color, c);
-        cx += FONT_WIDTH;
+    }
+}
+
+impl<T: Bitmap> Write for DisplayWriter<'_, T> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for c in s.chars() {
+            if c == '\n' {
+                self.x = self.left;
+                self.y += FONT_HEIGHT;
+                continue;
+            }
+            draw_char(self.buf, self.x, self.y, self.color, c);
+            self.x += FONT_WIDTH;
+        }
+        // 画面外への書き込みはpixel_at_mutが捨てるので、失敗することはない
+        Ok(())
     }
 }
 
@@ -288,6 +361,8 @@ struct EfiBootServicesTable {
         memory_map_size: *mut usize,
         // ファームウェアが現在の memory map を配置するbufferへのpointer
         memory_map: *mut u8,
+        // TODO:
+        // 仕様書からは、memory_mapはEFI_MEMORY_DESCRIPTORを返すはずだが、uint8で良い理由がわからない...
         map_key: *mut usize,
         descriptor_size: *mut usize,
         descriptor_version: *mut u32,
@@ -300,8 +375,109 @@ struct EfiBootServicesTable {
         interface: *mut *mut EfiVoid,
     ) -> EfiStatus,
 }
+
+impl EfiBootServicesTable {
+    fn get_memory_map(&self, map: &mut MemoryMapHolder) -> EfiStatus {
+        (self.get_memory_map)(
+            &mut map.memory_map_size,
+            map.memory_map_buffer.as_mut_ptr(),
+            &mut map.map_key,
+            &mut map.descriptor_size,
+            &mut map.descriptor_version,
+        )
+    }
+}
+
 const _: () = assert!(offset_of!(EfiBootServicesTable, get_memory_map) == 56);
 const _: () = assert!(offset_of!(EfiBootServicesTable, locate_protocol) == 320);
+
+/// UEFIの`get_memory_map`は、あるメモリ領域の descriptor の配列を返す
+/// 参考: https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#:~:text=EFI_MEMORY_DESCRIPTOR;
+/// TODO: それぞれの引数の型がなぜそれで良いのかあまり分かってない
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct EfiMemoryDescriptor {
+    memory_type: EfiMemoryType,
+    physical_start: u64,
+    virtual_start: u64,
+    number_of_pages: u64,
+    attribute: u64,
+}
+
+/// UEFIの`get_memory_map`によって返却されるメモリ領域の descriptor が示すメモリ領域の種類
+/// 参考: https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-allocatepages
+#[repr(i64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfiMemoryType {
+    EfiReservedMemoryType = 0,
+    EfiLoaderCode,
+    EfiLoaderData,
+    EfiBootServicesCode,
+    EfiBootServicesData,
+    EfiRuntimeServicesCode,
+    EfiRuntimeServicesData,
+    EfiConventionalMemory,
+    EfiUnusableMemory,
+    EfiACPIReclaimMemory,
+    EfiACPIMemoryNVS,
+    EfiMemoryMappedIO,
+    EfiMemoryMappedIOPortSpace,
+    EfiPalCode,
+    EfiPersistentMemory,
+    EfiUnacceptedMemoryType,
+    EfiMaxMemoryType,
+}
+
+const MEMORY_MAP_BUFFER_SIZE: usize = 0x8000;
+
+struct MemoryMapHolder {
+    memory_map_buffer: [u8; MEMORY_MAP_BUFFER_SIZE],
+    memory_map_size: usize,
+    map_key: usize,
+    descriptor_size: usize,
+    descriptor_version: u32,
+}
+
+struct MemoryMapIterator<'a> {
+    map: &'a MemoryMapHolder,
+    offset: usize,
+}
+
+impl<'a> Iterator for MemoryMapIterator<'a> {
+    type Item = &'a EfiMemoryDescriptor;
+    fn next(&mut self) -> Option<&'a EfiMemoryDescriptor> {
+        if self.offset >= self.map.memory_map_size {
+            None
+        } else {
+            let e: &EfiMemoryDescriptor = unsafe {
+                &*(self.map.memory_map_buffer.as_ptr().add(self.offset)
+                    as *const EfiMemoryDescriptor)
+            };
+            self.offset += self.map.descriptor_size;
+            Some(e)
+        }
+    }
+}
+
+impl MemoryMapHolder {
+    /// MemoryMapHolder の初期化
+    pub const fn new() -> MemoryMapHolder {
+        MemoryMapHolder {
+            memory_map_buffer: [0; MEMORY_MAP_BUFFER_SIZE],
+            memory_map_size: MEMORY_MAP_BUFFER_SIZE,
+            map_key: 0,
+            descriptor_size: 0,
+            descriptor_version: 0,
+        }
+    }
+
+    pub fn iter(&self) -> MemoryMapIterator {
+        MemoryMapIterator {
+            map: self,
+            offset: 0,
+        }
+    }
+}
 
 /// UEFIのSystem Table。ファームウェアが`efi_main`の引数として渡してくれる
 ///
