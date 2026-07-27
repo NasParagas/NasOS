@@ -37,7 +37,7 @@ enum EfiStatus {
 /// https://doc.rust-lang.org/rustc/platform-support/unknown-uefi.html#:~:text=Similarly%2C%20the%20entry,set%20to%20abort%2C
 /// https://doc.rust-lang.org/stable/rustc/symbol-mangling/index.html
 #[unsafe(no_mangle)]
-extern "efiapi" fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
+extern "efiapi" fn efi_main(image_handle: EfiHandle, efi_system_table: &EfiSystemTable) {
     const BACKGROUND_COLOR: u32 = 0x8c7db3;
     const FOREGROUND_COLOR: u32 = 0x000000;
     // frame buffer を初期化
@@ -58,6 +58,7 @@ extern "efiapi" fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSyst
     let status = efi_system_table
         .boot_services
         .get_memory_map(&mut memory_map);
+    let mut total_pages: u64 = 0;
     if status == EfiStatus::Success {
         let _ = writeln!(writer, "Get memory map.");
         // writerがカーソルを保持しているので、writeln!のたびに次の行へ進む
@@ -76,25 +77,45 @@ extern "efiapi" fn efi_main(_image_handle: EfiHandle, efi_system_table: &EfiSyst
                 "{:#018x}-{:#018x} {:?}",
                 e.physical_start, end, e.memory_type
             );
-            let total_pages: u64 = memory_map
+            total_pages = memory_map
                 .iter()
                 .filter(|e| e.memory_type == EfiMemoryType::EfiConventionalMemory)
                 .map(|e| e.number_of_pages)
                 .sum();
-            let _ = writeln!(
-                writer,
-                "Available memory: {} MiB ({} pages)",
-                total_pages * 4096 / 1024 / 1024,
-                total_pages
-            );
         }
     } else {
         let _ = writeln!(writer, "Failed to get memory map.");
     }
+    let _ = writeln!(
+        writer,
+        "Available memory: {} MiB ({} pages)",
+        total_pages * 4096 / 1024 / 1024,
+        total_pages
+    );
+
+    exit_from_efi_boot_services(image_handle, efi_system_table, &mut memory_map);
+
+    writeln!(writer, "Hello Non-UEFI world!").unwrap();
 
     loop {
         // 割り込みがあるまで停止
         unsafe { asm!("hlt") }
+    }
+}
+
+fn exit_from_efi_boot_services(
+    image_handle: EfiHandle,
+    efi_system_table: &EfiSystemTable,
+    memory_map: &mut MemoryMapHolder,
+) {
+    loop {
+        let status = efi_system_table.boot_services.get_memory_map(memory_map);
+        assert_eq!(status, EfiStatus::Success);
+        let status =
+            (efi_system_table.boot_services.exit_boot_services)(image_handle, memory_map.map_key);
+        if status == EfiStatus::Success {
+            break;
+        }
     }
 }
 
@@ -367,7 +388,16 @@ struct EfiBootServicesTable {
         descriptor_size: *mut usize,
         descriptor_version: *mut u32,
     ) -> EfiStatus,
-    _skip1: [u8; 256],
+
+    _skip1: [u8; 168],
+
+    /// UEFI の BootServices とお別れする
+    ///
+    /// 参考: https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html#efi-boot-services-exitbootservices
+    exit_boot_services: extern "efiapi" fn(image_handle: EfiHandle, map_key: usize) -> EfiStatus,
+
+    _skip2: [u8; 80],
+
     /// GUIDを指定してプロトコルを検索し、ポインタを受け取る
     locate_protocol: extern "efiapi" fn(
         protocol: *const EfiGuid,
@@ -389,6 +419,7 @@ impl EfiBootServicesTable {
 }
 
 const _: () = assert!(offset_of!(EfiBootServicesTable, get_memory_map) == 56);
+const _: () = assert!(offset_of!(EfiBootServicesTable, exit_boot_services) == 232);
 const _: () = assert!(offset_of!(EfiBootServicesTable, locate_protocol) == 320);
 
 /// UEFIの`get_memory_map`は、あるメモリ領域の descriptor の配列を返す
