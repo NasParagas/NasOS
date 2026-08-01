@@ -44,7 +44,7 @@ qemu-system-x86_64 \
     -m 4G \
     -bios "$ovmf_path" \
     -drive format=raw,file=fat:rw:"$tmp_for_test" \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -device isa-debug-exit \
     -serial stdio \
     -display none \
     -no-reboot \

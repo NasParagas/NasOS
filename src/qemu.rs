@@ -4,12 +4,26 @@
 //! QEMUの`isa-debug-exit`デバイスは、指定したI/Oポートに値を書き込むと
 //! QEMU自身がその値から計算した終了コードで終了してくれるので、これを通信路として使う。
 //!
-//! `-device isa-debug-exit,iobase=0xf4,iosize=0x04`を付けて起動しておくこと
+//! `isa-debug-exit`デバイスの既定値は`iobase=0x501, iosize=0x02`
+//! 参考: https://gitlab.com/qemu-project/qemu/-/blob/master/hw/misc/debugexit.c#L59
+//!
+//! なおisa-debug-exitはデバッグ専用のため、QEMUのユーザ向けドキュメントには記載がない。
+//! 仕様の出典はQEMUのソースそのもの:
+//! https://gitlab.com/qemu-project/qemu/-/blob/master/hw/misc/debugexit.c
+//!
+//! ```c
+//! static void debug_exit_write(void *opaque, hwaddr addr, uint64_t val,
+//!                              unsigned width)
+//! {
+//!     qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
+//!                                            (val << 1) | 1);
+//! }
+//! ```
 
 use core::arch::asm;
 
 /// `isa-debug-exit`のI/Oポート。runnerスクリプトの`iobase`と一致させる
-const EXIT_PORT: u16 = 0xf4;
+const EXIT_PORT: u16 = 0x501;
 
 /// QEMUに渡す終了理由
 ///
@@ -17,7 +31,7 @@ const EXIT_PORT: u16 = 0xf4;
 /// 0を書くと終了コードが1になり「異常終了」と区別できないため、
 /// 意図的に0以外の値を選んでいる
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
+#[repr(u16)]
 pub enum QemuExitCode {
     /// QEMUの終了コードは33になる
     Success = 0x10,
@@ -33,9 +47,9 @@ pub fn exit_qemu(code: QemuExitCode) -> ! {
     // SAFETY: isa-debug-exitへの書き込み。実機では無意味だが害もない
     unsafe {
         asm!(
-            "out dx, eax",
+            "out dx, ax",
             in("dx") EXIT_PORT,
-            in("eax") code as u32,
+            in("ax") code as u16,
             options(nomem, nostack),
         )
     }
