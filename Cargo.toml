@@ -16,3 +16,9 @@ doctest = false
 name = "nas"
 path = "src/main.rs"
 test = false
+
+# `harness = false`にすると、cargoは--testを付けずにただのバイナリとしてビルドし、
+# 出来上がったものを`.cargo/config.toml`の`runner`(=QEMU)に渡して実行する
+[[test]]
+name = "qemu"
+harness = false
