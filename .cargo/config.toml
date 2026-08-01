@@ -1,3 +1,6 @@
+# 参考:
+# https://doc.rust-lang.org/cargo/reference/config.html
+
 # ビルド対象のターゲット
 # 指定しておくと`--target`なしでcargoコマンドを実行できる。
 # rust-analyzerもこの設定を読むので、ホスト(aarch64-apple-darwin)向けに解析されて
@@ -23,20 +26,3 @@ target = "x86_64-unknown-uefi"
 # NOTE: 環境変数`RUSTFLAGS`が設定されているとそちらが優先され、ここの指定は無視される
 rustflags = ["-Cforce-unwind-tables", "-Cforce-frame-pointers", "-Cno-redzone"]
 
-# NOTE: このセクションはnightlyでのみ有効。stableではエラーも警告も出さず黙って無視されるので、
-#       「書いたのに効いていない」ことに気づきにくい。
-#       有効にするにはrust-toolchain.tomlでnightlyを指定し、`rustup component add rust-src`が必要
-[unstable]
-# rustupが配布するビルド済みのcore/allocをリンクする代わりに、ソースからビルドし直す。
-# 上のrustflags(特に-Cno-redzone)をcore自身にも適用するため、
-# またビルド済みバイナリが配布されない独自ターゲットに対応するために使う。
-#   core:              no_stdの土台
-#   compiler_builtins: コンパイラが暗黙に呼ぶ低レベルルーチン(128bit除算など)
-#   alloc:             Vec/Box/String。`#[global_allocator]`に自前アロケータを登録すれば使える
-#   panic_abort:       panic時にabortするランタイム
-build-std = ["core", "compiler_builtins", "alloc", "panic_abort"]
-# compiler_builtinsの`mem`フィーチャを有効にし、memcpy/memset/memcmp/memmoveを提供させる。
-# LLVMは構造体のコピーやスライス操作をこれらの呼び出しにコンパイルするが、
-# OSの無い環境にlibcはいないので、指定しないと`undefined symbol: memcpy`でリンクエラーになる。
-# (ビルド済みのrust-stdには最初から入っているが、build-stdを始めると自分で面倒を見る必要がある)
-build-std-features = ["compiler-builtins-mem"]
