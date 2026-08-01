@@ -4,3 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+# 標準のテストハーネス(libtest)はstdを必要とするため、no_stdでは使えない。
+# lib/binのテストターゲットを無効化し、tests/qemu.rs だけを
+# `harness = false`(=自前でmainを書く)のテストターゲットとして使う
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "nas"
+path = "src/main.rs"
+test = false
